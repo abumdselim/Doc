@@ -22,7 +22,7 @@ Standby is one Cloudflare Worker, four storage bindings, and one external depend
 
 **Telegram discipline** (from the Bot API + FAQ): webhooks are verified with a per-site `secret_token` carried in `X-Telegram-Bot-Api-Secret-Token`; outbound sends respect **1 message/second per chat**; `drop_pending_updates: true` at every webhook registration so deploys don't replay old visitor messages.
 
-**Free-tier budget that shapes the design** (per day, reset 00:00 UTC): Workers 100k requests (exceeding → Error 1027); D1 5M rows read / 100k rows written; KV 1,000 writes; DO 100k requests + 13,000 GB-s duration; incoming WebSocket messages bill at 20:1. Practical reading: **~25,000 messages/day across all your sites** before the first wall, and the D1 rows-written quota — not CPU — is the ceiling your write-path design protects first. That is why counters live in one DO (not per-request KV writes), why the outbox flushes in batches, and why DO event logs sync to D1 lazily rather than per message.
+**Free-tier budget that shapes the design** (per day, reset 00:00 UTC): Workers 100k requests (exceeding → Error 1027); D1 5M rows read / 100k rows written — **and Cloudflare bills index maintenance as extra rows written** ("Indexes will add an additional written row when writes include the indexed column"), so the real inbound path costs ~10–12 rows/message, not 3; KV 1,000 writes; DO 100k requests + 13,000 GB-s duration; incoming WebSocket messages bill at 20:1. Two ceilings bind message capacity: requests allow ~25k messages/day, rows-written allow ~8–10k — **the binding one is rows-written**, so the planning number is **~10,000 messages/day across all your sites**, and the only lawful source of a public capacity number is P5's load test (measuring rows_written per message via D1's `meta` object). That is why counters live in one DO (not per-request KV writes), why the outbox and stats flush in batches, why every index on a write-path table must justify itself — and why the widget never polls on a fixed schedule: a naive 5-second poll burns 720 requests/hour per open chat, so ~139 open-chat-hours would exhaust the entire daily request budget; the poll is activity-adaptive instead (P2).
 
 ---
 
@@ -30,9 +30,10 @@ Standby is one Cloudflare Worker, four storage bindings, and one external depend
 
 These contracts hold in every prompt; later prompts never redefine them.
 
-- **IDs.** `site_key`: 26-char URL-safe (`A-Za-z0-9_`), generated with `crypto.randomUUID()` ×2 concatenated. D1 primary keys: `TEXT` from `lower(hex(randomblob(16)))` — unguessable, non-enumerable. `telegram_message_id`: Telegram's own message id, `INTEGER UNIQUE`.
+- **IDs.** `site_key`: 26-char URL-safe (`A-Za-z0-9_`), generated with `crypto.randomUUID()` ×2 concatenated. D1 primary keys: `TEXT` from `lower(hex(randomblob(16)))` — unguessable, non-enumerable. `telegram_message_id`: Telegram's own message id — **unique only within one chat**, so uniqueness is enforced as `UNIQUE INDEX (site_id, telegram_message_id)`, never a column-level UNIQUE (a global UNIQUE breaks the moment a second bot or site exists).
+- **Bot topology.** Two bot roles, so login never depends on a site bot being connected yet: the **auth bot** (one per deployment, secret `AUTH_BOT_TOKEN`) whose only job is DMing dashboard magic links, and each owner's **site bot(s)** (per-site tokens in D1) that carry customer chats. Self-host single-owner mode may point both roles at one bot; hosted mode never mixes them. Owner-binding to a site bot uses a **one-time start token**: the wizard generates `start_token` (26-char, 15-min TTL) and the owner opens `t.me/<bot>?start=<token>`; only `/start <token>` with a live token claims ownership — a bare `/start` binds nothing (P1).
 - **API envelope.** Success: `{ ok: true, ...fields }`. Failure: `{ ok: false, error: { code: string, message: string } }` with a matching 4xx status. Codes are stable strings (`rate_limited`, `invalid_site_key`, `not_found`, `forbidden`) — the widget branches on `error.code`, never on message text.
-- **Env contract.** Bindings: `DB` (D1), `CACHE` (KV), `SESSION_ROOM` (Durable Object namespace), `ASSETS` (Static Assets). Secrets via `wrangler secret put`: `MASTER_SECRET` (token encryption + cookie HMAC), `IP_PEPPER` (per-site salt for IP hashing). Plain vars in `wrangler.toml`: none secret, ever.
+- **Env contract.** Bindings: `DB` (D1), `CACHE` (KV), `SESSION_ROOM` (Durable Object namespace), `ASSETS` (Static Assets). Secrets via `wrangler secret put`: `MASTER_SECRET` (token encryption + cookie HMAC), `IP_PEPPER` (per-site salt for IP hashing), `AUTH_BOT_TOKEN` (the deployment auth bot — dashboard magic-link DMs only). Plain vars in `wrangler.toml`: none secret, ever.
 - **Error/status model for messages.** `chat_messages.delivery_status` ∈ `('sent','delivered','read')` (SQLite `CHECK`): `sent` = Telegram accepted the notification; `delivered` = owner notification confirmed in the owner's Telegram (webhook ack); `read` = owner began a reply to that session. The widget renders single ✓ (sent), double ✓ muted (delivered), double ✓ brand-blue (read) — inline, 10px, under the bubble.
 - **Time.** All timestamps UTC ISO-8601; rendering localizes in the client. Telegram epoch seconds are converted at the edge.
 - **TypeScript strict** everywhere; `any` requires a justification comment. Prettier defaults, no semicolons debates — follow the repo's existing files.
@@ -73,13 +74,14 @@ DELIVERABLES
 2. package.json devDependencies: wrangler, typescript, vitest, @cloudflare/workers-types, @cloudflare/vitest-pool-workers.
 3. tsconfig.json: strict, module NodeNext-ish for Workers (ES2022 target, "types": ["@cloudflare/workers-types"]), noUncheckedIndexedAccess.
 4. src/index.ts — a fetch() handler routing by pathname to placeholder handlers under src/handlers/, each returning 501 with a TODO comment referencing the phase that fills it (P1, P2, P3, P4).
-5. migrations/0001_init.sql — full schema, SQLite dialect, with FOREIGN KEYS and non-enumerable ids:
-   - sites(id TEXT PRIMARY KEY, owner_chat_id INTEGER, site_key TEXT NOT NULL UNIQUE, domain TEXT, telegram_bot_token TEXT, webhook_secret TEXT, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)
+5. migrations/0001_init.sql — full schema, SQLite dialect, with FOREIGN KEYS and non-enumerable ids (SIX tables — list them all; admin_users is created here because P1's owner-claim writes it):
+   - sites(id TEXT PRIMARY KEY, owner_chat_id INTEGER, owner_telegram_user_id INTEGER, site_key TEXT NOT NULL UNIQUE, domain TEXT, telegram_bot_token TEXT, webhook_secret TEXT, start_token TEXT UNIQUE, start_token_expires_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP) — start_token: the one-time owner-claim token (26-char, 15-min TTL) consumed by /start <token>; UNIQUE so two sites never share a live claim token.
    - site_configs(site_id TEXT PRIMARY KEY REFERENCES sites(id) ON DELETE CASCADE, greeting TEXT NOT NULL DEFAULT '', accent_color TEXT NOT NULL DEFAULT '#1B7CF7', position TEXT NOT NULL DEFAULT 'bottom-right' CHECK(position IN ('bottom-left','bottom-right')), offline_hours TEXT, is_active INTEGER NOT NULL DEFAULT 1)
    - visitors(id TEXT PRIMARY KEY, site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE, display_name TEXT, first_seen TEXT NOT NULL, last_active TEXT NOT NULL)
    - sessions(id TEXT PRIMARY KEY, site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE, visitor_id TEXT NOT NULL REFERENCES visitors(id) ON DELETE CASCADE, page_url TEXT, last_message_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)
-   - chat_messages(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('visitor','owner','system')), text TEXT NOT NULL, telegram_message_id INTEGER UNIQUE, delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK(delivery_status IN ('sent','delivered','read')), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)
-   - Indexes: chat_messages(session_id, created_at), sessions(site_id, last_message_at), visitors(site_id, last_active). Every id TEXT default lower(hex(randomblob(16))).
+   - chat_messages(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('visitor','owner','system')), text TEXT NOT NULL, telegram_message_id INTEGER, delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK(delivery_status IN ('sent','delivered','read')), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP) — telegram_message_id has NO column-level UNIQUE (Telegram message ids are unique only within one chat; a global UNIQUE collides the moment a second bot or site exists). Uniqueness and the reply lookup are both SITE-SCOPED via the index below, and the lookup query always carries site_id from the webhook's own route.
+   - admin_users(telegram_user_id INTEGER PRIMARY KEY, handle TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP) — dashboard magic-link identities.
+   - Indexes: UNIQUE INDEX chat_msg_anchor ON chat_messages(site_id, telegram_message_id) — this both enforces the scoping and IS the reply-lookup index; chat_messages(session_id, created_at), sessions(site_id, last_message_at), visitors(site_id, last_active). Every id TEXT default lower(hex(randomblob(16))).
    - Note in a comment: D1 enforces FKs (PRAGMA foreign_keys), batches are atomic via DB.batch, and migrations should wrap schema changes that temporarily violate FK order in PRAGMA defer_foreign_keys — but this migration needs no deferral.
 6. src/router.test.ts — vitest-pool-workers smoke test: router returns 501 for unknown routes, 200 for GET /api/health.
 
@@ -93,7 +95,7 @@ Print files in this order: wrangler.jsonc, package.json, tsconfig.json, src/inde
 
 **Done when:**
 1. `npx wrangler dev` boots; GET /api/health returns `{ok:true}`; unknown routes return 501.
-2. `wrangler d1 migrations apply` creates all six tables with FKs (verify with `PRAGMA foreign_key_list(chat_messages)` — it lists the session FK).
+2. `wrangler d1 migrations apply` creates all six tables (sites, site_configs, visitors, sessions, chat_messages, admin_users) with FKs (verify with `PRAGMA foreign_key_list(chat_messages)` — it lists the session FK).
 3. `npx vitest run` is green (router smoke test).
 4. `wrangler types` (or manual check) confirms all four bindings resolve.
 
@@ -111,7 +113,7 @@ Print files in this order: wrangler.jsonc, package.json, tsconfig.json, src/inde
 ## P1 Prompt (paste verbatim)
 
 ```
-You are implementing the Telegram core of Standby, a Workers-based chat-to-Telegram bridge. The P0 scaffold exists (typed router, D1 binding DB, migrations applied, tables sites/site_configs/chat_messages...). Implement, in TypeScript strict:
+You are implementing the Telegram core of Standby, a Workers-based chat-to-Telegram bridge. The P0 scaffold exists (typed router, D1 binding DB, migrations applied, tables sites/site_configs/visitors/sessions/chat_messages/admin_users — six, all with FKs). Implement, in TypeScript strict:
 
 1. src/lib/telegram.ts — typed Bot API client:
    - callBotApi<T>(method, token, payload): POST https://api.telegram.org/bot<token>/<method>, JSON in/out; retry exactly once on 429 honoring parameters.retry_after; never throw on 4xx — return { ok, result, error }.
@@ -119,11 +121,12 @@ You are implementing the Telegram core of Standby, a Workers-based chat-to-Teleg
    - setWebhookWithSecret(env, site): setWebhook to https://<WORKER_HOST>/api/telegram-webhook/<site.site_key> with secret_token = site.webhook_secret (32+ chars, [A-Za-z0-9_-]), allowed_updates ["message"], drop_pending_updates true (deploys must never replay old visitor messages), max_connections 40.
 2. src/handlers/telegramWebhook.ts — POST /api/telegram-webhook/:siteKey:
    - Look up the site by site_key BEFORE anything else; reject with 403 if the X-Telegram-Bot-Api-Secret-Token header does not match sites.webhook_secret (constant-time compare via crypto.subtle).
-   - /start from the owner: persist chat id + Telegram user id (sites.owner_chat_id, admin_users), reply with a 2-line confirmation, return 200.
-   - A reply (message.reply_to_message present): find chat_messages WHERE telegram_message_id = reply_to_message.message_id → its session → insert the owner's text as chat_messages(role='owner', delivery_status='read' — the reply itself proves the owner read the thread) → return { sessionId, text } to the caller. Guard the whole path in one D1 batch.
-   - A NON-reply text from the owner: reply in Telegram with the rule reminder "Reply under a customer's message so Standby knows where to send it." Never broadcast.
+   - Deduplicate FIRST, before any write: migration 0002_webhook.sql creates processed_updates(site_id TEXT, update_id INTEGER, seen_at TEXT, PRIMARY KEY(site_id, update_id)); INSERT OR IGNORE and check meta.changes — 0 means Telegram redelivered an update we already handled → 200 and stop. The seen-set lives in D1, NOT KV (KV's 1,000 writes/day free cap would throttle all sites combined to ≤1,000 replies/day).
+   - /start CLAIM (the anti-hijack rule): a bare "/start" from ANYONE binds NOTHING — reply "This bot serves <site domain>. The owner must open the setup link from the dashboard." Only "/start <start_token>" where sites.start_token matches, is unused, and start_token_expires_at is in the future claims the site: in ONE batch set sites.owner_chat_id = message.chat.id, sites.owner_telegram_user_id = message.from.id, clear start_token, and upsert admin_users(telegram_user_id, handle). This is the ONLY path that ever writes owner_chat_id.
+   - A reply (message.reply_to_message present), only from the bound owner (message.from.id = sites.owner_telegram_user_id): find chat_messages WHERE site_id = <this site, from the route> AND telegram_message_id = reply_to_message.message_id — SITE-SCOPED on purpose, because Telegram message ids are unique only within a chat, so another site's messages can never collide → its session → insert the owner's text as chat_messages(role='owner', delivery_status='read' — the reply itself proves the owner read the thread). Guard the whole path in one D1 batch. Replies from anyone else: ignore silently.
+   - A NON-reply text from the bound owner: reply in Telegram with the rule reminder "Reply under a customer's message so Standby knows where to send it." Never broadcast. Non-owners: ignore.
    - ALWAYS return 200 to Telegram, even on handled errors (Telegram retries non-2xx aggressively); log a structured line {route, site_id, ms, status} instead.
-3. src/lib/sendLedger.ts — send-rate ledger in D1 (not memory; isolates are ephemeral): a sends table (migration 0002_sends.sql: site_id TEXT, chat_id INTEGER, sent_at TEXT, INDEX (site_id, chat_id, sent_at)) with canSendNow(siteId, chatId) = no row within the last 1.1s — Telegram's limit is 1 message/second per chat; short bursts are tolerated but 429s eventually. Use it in sendOwnerNotification to skip-and-queue (P5's outbox) rather than burst. Note in a comment: exact per-chat pacing later moves into the SessionRoom DO; D1 stays the durable ledger.
+3. src/lib/sendLedger.ts — send-rate ledger in D1 (not memory; isolates are ephemeral): a sends table (in the SAME 0002_webhook.sql: site_id TEXT, chat_id INTEGER, sent_at TEXT, INDEX (site_id, chat_id, sent_at)) with canSendNow(siteId, chatId) = no row within the last 1.1s — Telegram's limit is 1 message/second per chat; short bursts are tolerated but 429s eventually. Use it in sendOwnerNotification to skip-and-queue (P5's outbox) rather than burst. Note in a comment: exact per-chat pacing moves into the SessionRoom DO in P3, at which point migration 0006_drop_sends.sql drops this table (write-path diet: every D1 table write also bills its indexes).
 4. src/handlers/sendToTelegram.ts — POST /api/chat (visitor side, wired in P2): validate site_key, upsert session, insert chat_messages(role='visitor', delivery_status='sent'), call sendOwnerNotification, persist the returned Telegram message id into chat_messages.telegram_message_id — THIS ID IS THE ROUTING ANCHOR (R1); if Telegram fails, leave the row, return ok with delivered:false, and note the row for P5's outbox.
 
 HARD REQUIREMENTS
@@ -131,15 +134,17 @@ HARD REQUIREMENTS
 - The webhook secret never appears in any log line; tokens are redacted (first 6 + last 4) in any preview.
 - Every handler is a pure function of (request, env) for testability.
 
-Output: full contents of telegram.ts, telegramWebhook.ts, sendLedger.ts, sendToTelegram.ts, migrations/0002_sends.sql, plus a curl script that (a) sets the webhook against wrangler dev's URL with a placeholder token, (b) simulates a webhook POST with a fake update JSON (start / visitor-noted / owner-reply / non-reply / tampered-secret), and (c) prints the expected 200 responses. Then the five manual test cases with expected Telegram behavior.
+Output: full contents of telegram.ts, telegramWebhook.ts, sendLedger.ts, sendToTelegram.ts, migrations/0002_webhook.sql (processed_updates + sends), plus a curl script that (a) sets the webhook against wrangler dev's URL with a placeholder token, and (b) simulates webhook POSTs with fake update JSON for SIX cases — tampered-secret, bare-/start from a stranger (must bind nothing), /start <valid token> (claims), owner-reply, owner non-reply, and the SAME update replayed twice (second must 200-and-stop) — and (c) prints the expected responses. Then the six manual test cases with expected Telegram behavior.
 ```
 
 **Done when:**
 1. curl with a tampered secret returns 403 and inserts nothing.
-2. Simulated visitor message → owner's Telegram shows the 3-line card with ForceReply; the row's `telegram_message_id` is populated.
-3. Owner replies in Telegram (real app) → a `role='owner'` row appears with the right session_id; non-replies get the reminder, no insert.
-4. Two sends to the same chat within 1.1 s: the second is queued, not sent.
-5. Every webhook response is 200 (check `wrangler tail` — no 500s).
+2. A STRANGER's bare `/start` binds nothing; only `/start <start_token>` from the wizard's t.me/<bot>?start=<token> link claims the site (owner_chat_id + admin_users written, token cleared).
+3. Simulated visitor message → owner's Telegram shows the 3-line card with ForceReply; the row's `telegram_message_id` is populated.
+4. Owner replies in Telegram (real app) → a `role='owner'` row appears with the right session_id; non-replies get the reminder, no insert.
+5. The same update_id replayed twice produces exactly one row and two 200s.
+6. Two sends to the same chat within 1.1 s: the second is queued, not sent.
+7. Every webhook response is 200 (check `wrangler tail` — no 500s).
 
 **Next:** P2 builds the visitor-facing widget that feeds this spine.
 
@@ -165,7 +170,7 @@ FILES
    - Optimistic UI: on send, the bubble renders instantly at 60% opacity with no status mark; on HTTP success → full opacity + ✓ (sent); on poll confirming delivery → ✓✓ muted; on owner activity → ✓✓ brand accent. On failure → red retry glyph + tap-to-retry (re-POST, no duplicate row server-side: the POST is idempotent by client_message_id — add client_message_id TEXT to the send API and a UNIQUE(session_id, client_message_id) to chat_messages in migration 0003_client_msg.sql).
    - Composer: maxlength 2000, Enter sends / Shift+Enter newline, send button 36px circular.
    - Offline state: bootstrap returns offline:true when outside site_configs.offline_hours → grey presence dot + system line "We're away — leave a message, we'll reply in the morning." Composer stays open (messages queue to D1 and notify on the owner's next online window via P5's outbox).
-   - Polling (P2 transport; P3 upgrades to WebSocket): GET /api/chat/poll?session_id&after=<last_id> every 5 s while visible, backing to 30 s on document.hidden, immediate poll after send. Response caps at 25 messages (D1 rows-read discipline).
+   - Polling (P2 transport; P3 upgrades to WebSocket) — ACTIVITY-ADAPTIVE, never fixed-interval: a naive 5-second poll costs 720 requests/hour per open chat, and ~139 open-chat-hours would eat the ENTIRE 100k/day budget. Rules: poll 5 s after the visitor's own send or after any new message arrives; each EMPTY response doubles the delay (5 → 10 → 20 → 40 s cap); any new messages reset the delay to 5 s; document.hidden pauses polling entirely (resume + immediate poll on visibilitychange). Response caps at 25 messages (D1 rows-read discipline).
    - localStorage: standby:<siteKey>:session_id — namespaced per site so one domain can test multiple sites.
    - Mobile: below 768px the panel opens as a full-screen sheet (safe-area insets top/bottom).
    - Motion (design tokens): panel-open 240ms cubic-bezier(.2,.7,.3,1); new-message 180ms ease-out; hover/press 120ms; all as CSS custom properties so the dashboard customizer can retune them. prefers-reduced-motion: transforms off, opacity-only 80ms.
@@ -187,7 +192,7 @@ Output full file contents, migrations/0003_client_msg.sql, then a 10-item manual
 1. A one-line `<script>` on a blank static page opens a working chat; first paint of the panel ≤ 120 ms local.
 2. Message typed in browser → card in owner's Telegram within 3 s; optimistic ✓ appears instantly.
 3. Duplicate POST (same client_message_id) creates no second row.
-4. Poll respects visibility backoff (throttle the tab, watch the interval grow to 30 s).
+4. Poll is activity-adaptive: idle intervals double to the 40 s cap, any message resets to 5 s, and a hidden tab stops polling (watch the interval grow, then freeze).
 5. At 320px width: full-screen sheet, composer usable, no horizontal scroll.
 
 **Next:** P3 upgrades delivery from polling to hibernating WebSockets.
@@ -224,7 +229,7 @@ IMPLEMENT
    - Hibernation quota comment (exact numbers): DO free tier = 100k requests/day + 13,000 GB-s/day duration; hibernation-eligible idle is NOT billed duration; incoming WebSocket messages bill at 20:1 (100 frames ≈ 5 billed requests); auto-responses (setWebSocketAutoResponse) add no wall-clock time. With those numbers, 100 concurrent idle sockets cost ~0 duration.
 2. src/do/ipGuard.ts — the per-IP sliding-window DO (same rateLimit pattern, no other duties).
 3. src/handlers/wsUpgrade.ts — validate site_key + session; on success forward the upgrade; on failure 403 with the standard error envelope.
-4. Wire P1's reply router: after inserting the owner reply in D1, ALSO call the DO's pushOwnerMessage (the DO is the fan-out, D1 stays the ledger). Delete the P2 in-Worker sliding-window rate code — SessionRoom + IpGuard now own all counters (KV was never used; keep it that way).
+4. Wire P1's reply router: after inserting the owner reply in D1, ALSO call the DO's pushOwnerMessage (the DO is the fan-out, D1 stays the ledger). Delete the P2 in-Worker sliding-window rate code — SessionRoom + IpGuard now own all counters (KV was never used; keep it that way). WRITE-PATH DIET (D1 bills index maintenance as extra rows written, so cut write-path tables): now that pacing is authoritative in the DO, migration 0006_drop_sends.sql drops the P1 sends table and sendLedger.ts is deleted (the DO answers canSendNow in-memory over its SQLite); and the per-message stats upsert moves OUT of the inbound batch into the P5 cron tick (aggregate in SQL from chat_messages, one upsert per site per tick — never per message).
 5. Widget transport upgrade: try WebSocket first ("/api/ws"); on error or close, retry twice with backoff, then fall back to the P2 poll loop permanently for that page load. On reconnect (socket re-established), call eventsAfter(lastSeq) to catch up exactly-once (seq is monotonic). Show a subtle "reconnecting" chip (aria-live announce), 160ms fade.
 
 REQUIREMENTS
@@ -249,24 +254,25 @@ Output: the full SessionRoom class, IpGuard class, wsUpgrade.ts, the reply-route
 # P4 — Owner Dashboard — Wizard, Customizer, Customers, History
 
 **When to run:** Days 19–27 (can overlap P3)
-**Engineering decision this phase locks in:** the owner's identity is their Telegram account (magic-link sign-in), and every site-scoped query is owner-scoped server-side — a site_id from the client is never trusted, only verified against ownership.
+**Engineering decision this phase locks in:** the owner's identity is their Telegram account (magic-link sign-in via a deployment-level **auth bot**, so login never depends on a site bot existing yet), and every site-scoped query is owner-scoped server-side — a site_id from the client is never trusted, only verified against ownership.
 
-**Why this prompt exists:** Turns the project from a developer script into a product: the 60-second install wizard, live-preview customizer, the customer list, and the conversation history — the complete dashboard.standby.im experience.
+**Why this prompt exists:** Turns the project from a developer script into a product: the 60-second install wizard, live-preview customizer, the customer list, and the conversation history — the complete dashboard.standby.im experience. The two-bot topology (auth bot = login DMs only; site bots = customer chats) is what makes the onboarding loop work: a brand-new owner logs in with NO site bot connected yet, then connects one through the wizard.
 
 ## P4 Prompt (paste verbatim)
 
 ```
 Build the Standby owner dashboard (dashboard.standby.im) as Static Assets + API routes inside the SAME Worker. Vanilla Preact, hash routing (#/wizard, #/sites, #/site/:id, #/customers, #/history/:session).
 
-AUTH (implement first)
-- Magic-link sign-in: owner enters their Telegram handle → validate format ^@[a-zA-Z][a-zA-Z0-9_]{4,30}$ (no resolve-attempt, no messages to arbitrary handles: the bot can only DM people who have started it, so the UI says "Open Telegram, press Start on the bot, then enter your handle").
-- POST /admin/api/login {handle} → validate the handle server-side against ^@[a-zA-Z][a-zA-Z0-9_]{4,30}$; creates login_tokens row (token = 32-char random, telegram_user_id resolved at claim time, expires_at = now+15min, used_at NULL, one-time use). Per-IP brute-force protection: IpGuard DO, 3 attempts / 10 min. The bot DMs a one-time link /admin/auth?token=... — click → Worker sets a signed session cookie (HMAC-SHA256 over telegram_user_id + expiry, secret env.MASTER_SECRET, 7-day expiry, HttpOnly, Secure, SameSite=Lax) and redirects to #/sites.
+AUTH (implement first) — TWO-BOT TOPOLOGY, breaking the login↔bot deadlock:
+- The AUTH BOT (deployment-level, token in secret env.AUTH_BOT_TOKEN, set via `wrangler secret put`) exists ONLY to deliver dashboard magic links. It is created once by the deployer (self-host: may be the same physical bot as your site bot; hosted: a separate, central bot, never mixed with customer traffic). Because login uses this bot, a brand-new owner with NO site bot can always sign in — the deadlock "dashboard needs a bot DM, bot setup needs the dashboard" is impossible.
+- Magic-link sign-in: owner enters their Telegram handle → validate format ^@[a-zA-Z][a-zA-Z0-9_]{4,30}$ (no resolve-attempt, no messages to arbitrary handles: the auth bot can only DM people who have started it, so the UI says "Open Telegram, press Start on the auth bot @..., then enter your handle").
+- POST /admin/api/login {handle} → validate the handle server-side against ^@[a-zA-Z][a-zA-Z0-9_]{4,30}$; creates login_tokens row (migration 0004_visitors.sql also creates login_tokens: token TEXT PRIMARY KEY, telegram_handle TEXT, expires_at TEXT, used_at TEXT) (token = 32-char random, expires_at = now+15min, one-time use). Per-IP brute-force protection: IpGuard DO, 3 attempts / 10 min. The AUTH BOT DMs a one-time link /admin/auth?token=... — click → Worker resolves the handle to telegram_user_id at claim time, sets a signed session cookie (HMAC-SHA256 over telegram_user_id + expiry, secret env.MASTER_SECRET, 7-day expiry, HttpOnly, Secure, SameSite=Lax) and redirects to #/sites.
 - Every /admin/api route verifies the cookie via requireAdmin(env, request) and every site-scoped route additionally calls requireOwnedSite(env, session, site_id) — ownership derived from the session's telegram_user_id → sites, NEVER from a client-supplied site_id alone. Cross-owner access returns 404 (not 403 — don't reveal existence).
 
 PAGES & FLOWS
 1. #/wizard — resilient to re-entry (each step idempotent, server-state-driven):
    a. Paste bot token: client-side format check ^[0-9]+:[A-Za-z0-9_-]{30,}$; POST /admin/api/sites {bot_token} → server stores token AES-GCM-encrypted (key derived from env.MASTER_SECRET via HKDF), returns redacted preview (first 6 + last 4). NEVER localStorage, never echoed.
-   b. Connect: server registers the webhook via P1's setWebhookWithSecret (per-site URL /api/telegram-webhook/<site_key>, per-site secret) with drop_pending_updates, then the page shows "Open Telegram → press Start → come back." The page polls GET /admin/api/wizard/status?site= every 5 s (auto-stop after 60 s) until sites.owner_chat_id IS NOT NULL (the /start webhook handler writes it — P1). Then show t.me/<bot> link + a test-message send button.
+   b. Connect: server registers the webhook via P1's setWebhookWithSecret (per-site URL /api/telegram-webhook/<site_key>, per-site secret) with drop_pending_updates, generates the one-time start_token (26-char, 15-min TTL) on sites, and shows the deep link t.me/<bot>?start=<start_token> as a big button ("Open Telegram and press Start"). The page polls GET /admin/api/wizard/status?site= every 5 s (auto-stop after 60 s) until sites.owner_chat_id IS NOT NULL (only /start <start_token> flips it — P1's claim rule; a stranger's bare /start can never hijack). Then show t.me/<bot> link + a test-message send button.
    c. Configure: domain (optional), greeting, accent color (5 presets: #1B7CF7, #0F172A, #2E8B57, #C9A227, #7C3AED — contrast-safe, no free-form picker), position, offline hours, is_active defaulting to TRUE. On save: generate site_key (26-char from 2× crypto.randomUUID), return the embed snippet with a Copy button:
       <script>window.STANDBY={siteKey:"...",baseUrl:"https://chat.standby.im"};</script>
       <script src="https://chat.standby.im/widget.js" defer></script>
@@ -332,7 +338,8 @@ Harden Standby (Workers + D1 + DO + widget) for public launch. Audit first, then
 4. OBSERVABILITY (free-tier legal):
    - One structured log line per request: {route, site_id, ms, status} via console.log (wrangler tail).
    - GET /api/health: {ok, db: true/false, ts} (subcheck: SELECT 1) — for an external free uptime monitor; also warms cold starts.
-   - message_stats table per site per day (site_id, day, inbound, outbound, replies) — updated by ONE UPDATE ... ON CONFLICT upsert per message inside the existing insert batch (not a separate query), and reconciled nightly by the same cron (outbox tick also refreshes stats) — never KV (1,000 writes/day cap).
+   - message_stats table per site per day (site_id, day, inbound, outbound, replies) — NO per-message upsert (each costs its indexes too); the cron tick aggregates each site's day from chat_messages in ONE UPDATE ... ON CONFLICT upsert per site per tick — never KV (1,000 writes/day cap).
+6. LOAD TEST (the only lawful source of a public capacity number): a script (scripts/loadtest.mjs or a wrangler dev loop) sends N=100 realistic visitor messages through POST /api/chat and reads D1's meta.rows_written per query; it prints a table: requests/message, D1 rows_written/message (expect ~10–12 AFTER the P3 diet), and derives the two ceilings — requests-ceiling and rows-written-ceiling (100k/day ÷ rows_per_message). The README's public capacity claim must quote the MEASURED number with "measured by the load test, your workload varies" — never a modeled estimate.
 5. MULTI-TENANT ISOLATION (hosted posture):
    - Audit every /admin/api route calls requireOwnedSite — output the list, each verified.
    - Isolation test (vitest): two owners, two sites, two bots — A's cookie on B's site_id, customer list, CSV, history → all 404.
@@ -348,6 +355,7 @@ Output: changed/new files, the secret-audit list (every touchpoint + fix), the i
 3. Token redaction verified: `wrangler tail` during a full wizard run shows no token or secret material.
 4. Isolation test green (A-on-B → 404 across every route).
 5. The leave-the-free-tier table exists with exact verified numbers.
+6. The load test runs and prints rows_written/message; the measured capacity number (not 25k) is what P6's README quotes.
 
 **Next:** P6 writes the docs and positioning; P7 plans the launch.
 
@@ -366,11 +374,11 @@ Output: changed/new files, the secret-audit list (every touchpoint + fix), the i
 Write the launch documentation set for Standby — "a website chat widget that turns your Telegram into your inbox." Two personas: (A) solo developer/freelancer self-hosting, (B) non-technical small-business owner on the hosted version.
 
 DELIVERABLE 1 — README.md (the landing page):
-- Hero: one-sentence value prop + 3-step install (paste snippet, press Start in Telegram, you're live) + a 3-node text mini-diagram (visitor → Worker → Telegram → back).
+- Hero: one-sentence value prop + 3-step install (paste snippet, open the wizard's Telegram link and press Start, you're live) + a 3-node text mini-diagram (visitor → Worker → Telegram → back).
 - "Why Standby" table: 4 rows (vs tawk.to-style inbox tools, vs plain Telegram button widgets, vs Intergram, vs full helpdesks) — what each forces on you vs what Standby does. Confident tone, no trash-talk, no competitor name-dropping beyond the category.
-- Quickstart (self-host): prerequisites (Node 20+, free Cloudflare account, Telegram account, your own domain); an 8-step numbered guide from git clone to a test message in Telegram, with exact wrangler commands and where every value comes from (D1 id, KV id, MASTER_SECRET, IP_PEPPER, bot token via `wrangler secret put`).
+- Quickstart (self-host): prerequisites (Node 20+, free Cloudflare account, Telegram account, your own domain); an 8-step numbered guide from git clone to a test message in Telegram, with exact wrangler commands and where every value comes from (D1 id, KV id, MASTER_SECRET, IP_PEPPER, AUTH_BOT_TOKEN via `wrangler secret put`, site bot token via the dashboard wizard only).
 - Configuration reference: every wrangler.jsonc key and dashboard setting, one line each.
-- Free-tier honesty section with EXACT numbers: 100k requests/day (Error 1027 on breach), D1 5M rows-read + 100k rows-written/day, KV 1,000 writes/day (and that Standby's design keeps KV read-mostly), DO 100k requests + 13,000 GB-s/day with hibernation making open sockets ~free, incoming WS messages 20:1. Practical translation: "~25,000 messages/day across all your sites."
+- Free-tier honesty section with EXACT numbers: 100k requests/day (Error 1027 on breach), D1 5M rows-read + 100k rows-written/day (NOTING that Cloudflare bills index maintenance as extra rows written, so real write paths cost ~10–12 rows/message, not 3), KV 1,000 writes/day (and that Standby's design keeps KV read-mostly), DO 100k requests + 13,000 GB-s/day with hibernation making open sockets ~free, incoming WS messages 20:1. Capacity claim: quote P5's MEASURED load-test number (≈10k messages/day class, NOT a theoretical 25k), phrased "measured by our load test; your workload varies."
 - FAQ: 8 real questions (Is my data mine? Telegram is banned in my country — now what? Why not WhatsApp? Does my visitor need Telegram? What happens at the limits? Can my team answer in one group? Do you store file contents? How do I uninstall cleanly?).
 
 DELIVERABLE 2 — docs/ structure: file tree (getting-started, self-hosting, customizing, telegram-best-practices, api, troubleshooting) one line each; then write the FULL troubleshooting page — 12 items mapped from the real failure modes: webhook 403 (secret rotated?), silent no-delivery (owner never pressed Start), Error 1027 (daily cap — what resets at 00:00 UTC), 429 from Telegram (pacing), offline-hours confusion, session restore quirks, CSP blocks the iframe (host-site CSP notes), customizer preview stale, CSV export size limits (2,000-row server pages), rate-limited login (3/10min), reconnect chip visible too long, migrating off Standby (data export).
@@ -434,12 +442,12 @@ Format everything as ready-to-paste assets (exact titles, exact first comments, 
 | Phase | The one gate that matters |
 |---|---|
 | P0 | Schema has enforced FKs; router 501s; vitest green |
-| P1 | A real Telegram reply lands as role='owner' on the right session |
-| P2 | A visitor's browser → owner's Telegram → browser round-trip on a static page |
-| P3 | Sub-second push through a hibernating DO; reconnect catches up exactly-once |
-| P4 | A non-developer installs in < 5 min; cross-owner access 404s |
-| P5 | Abuse bounded, no dropped messages in failure tests, secrets redacted |
-| P6 | README quickstart completable without human help |
+| P1 | Only `/start <start_token>` binds a site (a stranger's bare /start never can); a real Telegram reply lands as role='owner' on the right session; replayed updates dedupe |
+| P2 | A visitor's browser → owner's Telegram → browser round-trip on a static page; the poll backs off when idle |
+| P3 | Sub-second push through a hibernating DO; reconnect catches up exactly-once; write-path diet applied (sends table dropped, stats cron-batched) |
+| P4 | A non-developer installs in < 5 min (auth bot logs them in before any site bot exists); cross-owner access 404s |
+| P5 | Abuse bounded, no dropped messages in failure tests, secrets redacted, load test publishes the MEASURED capacity number |
+| P6 | README quickstart completable without human help; capacity claim quotes the load test, not a model |
 | P7 | Every launch metric computable from D1 as-is |
 
-*Prompt series v2.0 — audited against Cloudflare Workers, D1, KV, Durable Objects and Telegram Bot API documentation (December 2026). MIT-licensed: edit freely for your own stack.*
+*Prompt series v2.1 — audited against Cloudflare Workers, D1, KV, Durable Objects and Telegram Bot API documentation (December 2026), plus a third-party security/capacity review (owner-claim hijack, per-chat message-id scoping, login topology, polling and rows-written budgets — all addressed above). MIT-licensed: edit freely for your own stack.*
